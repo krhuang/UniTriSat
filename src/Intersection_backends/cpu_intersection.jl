@@ -467,7 +467,7 @@ end
 # D * 2B * |det of a (D-1)x(D-1) matrix with entries <= 2B|; bounding that
 # determinant by min(Hadamard, Leibniz) gives the largest B that keeps every
 # intermediate inside Int64:
-const _MAX_ABS_COORD = Dict(3 => 577053, 4 => 12904, 5 => 1292, 6 => 274,
+const _MAX_ABS_COORD = Dict(2 => 1073741823, 3 => 577053, 4 => 12904, 5 => 1292, 6 => 274,
                             7 => 89, 8 => 38, 9 => 19, 10 => 11, 11 => 7, 12 => 5)
 
 function _check_coord_bound(P::AbstractMatrix{<:Integer}, ::Val{D}) where {D}

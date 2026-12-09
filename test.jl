@@ -108,6 +108,9 @@ s = ArgParseSettings()
   "--big"
     help = "run on the 2 big 3D polytopes, but without plotting"
     action = :store_true
+  "--matroids"
+    help = "run on all 35 matroid base polytopes on <= 6 elements (several minutes), not just the 28 with <= 15 vertices"
+    action = :store_true
 end
 parsed = parse_args(s)
 backend = parsed["backend"]
@@ -117,6 +120,7 @@ plot = parsed["plot"]
 incremental = parsed["incremental"]
 parallel_split_solving = parsed["parallel-solving"]
 big = parsed["big"]
+all_matroids = parsed["matroids"]
 reg_str = regular ? ", regular" : ""
 
 test_data = [   (3, 8, 125, 125),
@@ -150,6 +154,43 @@ for (i, (dim, vol, exp, exp_reg)) in enumerate(test_data)
     test = Test(i, dim, vol, exp, exp_reg)
     res = run_test(test)
     push!(test_results, res)
+end
+
+# Matroid base polytopes: every one has a regular unimodular triangulation
+# (Backman-Liu), so all must be triangulatable (and regularly so).
+let
+    polys = read_polytopes_from_file(abspath(joinpath(@__DIR__, "Polytopes/matroids/all_matroids_upto6")))
+    if !all_matroids
+        filter!(P -> size(P, 1) <= 15, polys)  # the other 7 take minutes; run them with --matroids
+    end
+    n = length(polys)
+    name = "Matroid base polytopes on <= 6 elements ($n polytopes, dim 3-5)$reg_str"
+    exp_reg_str = regular ? " and $n regularly triangulatable" : ""
+    println("-")
+    println(styled"{bold, blue:Test $(length(test_results) + 1): $name. Expect $n triangulatable$exp_reg_str}")
+    println("-")
+    result = triangulate(polys,
+                         terminal_output=terminal_output,
+                         intersection_backend=backend,
+                         return_triangulations="none",
+                         regular=regular,
+                         solver=solver,
+                         incremental_solving=incremental,
+                         parallel_split_solving=parallel_split_solving)
+    time = format_duration(result.total_time)
+    reason = ""
+    if result.number_triangulatable != n
+        reason *= "Expected $n triangulatable, got $(result.number_triangulatable)."
+    end
+    if regular && result.number_regularly_triangulatable != n
+        reason *= " Expected $n regularly triangulatable, got $(result.number_regularly_triangulatable)."
+    end
+    if isempty(reason)
+        println(styled"{bold, green:passed} in $time\n")
+    else
+        println(styled"{bold, red:failed}, $reason")
+    end
+    push!(test_results, TestResult(name, isempty(reason), reason, time))
 end
 
 if regular

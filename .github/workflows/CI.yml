@@ -1,0 +1,45 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+# A new push to a PR cancels that PR's run still in progress. Runs on main are
+# never cancelled, so every merged commit gets a result.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+  actions: write # lets julia-actions/cache delete caches it has replaced
+
+jobs:
+  test:
+    name: Julia ${{ matrix.version }} / ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    # README estimates ~15 min for the full suite on a laptop.
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        # 1.11 matches julia_version in Manifest.toml. Bump both together.
+        version: ['1.11']
+        # Linux x86_64 only: src/libcadical.so is a Linux x86_64 binary.
+        os: [ubuntu-latest]
+    env:
+      JULIA_NUM_THREADS: auto
+    steps:
+      - uses: actions/checkout@v7
+      - uses: julia-actions/setup-julia@v3
+        with:
+          version: ${{ matrix.version }}
+      - uses: julia-actions/cache@v3
+      - uses: julia-actions/julia-buildpkg@v1
+      # Runs Pkg.test(), i.e. test/runtests.jl.
+      - uses: julia-actions/julia-runtest@v1
+        with:
+          # Coverage instrumentation slows the suite down and nothing uploads it.
+          coverage: false
