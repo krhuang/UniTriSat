@@ -2,12 +2,12 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, dev]
   pull_request:
   workflow_dispatch:
 
-# A new push to a PR cancels that PR's run still in progress. Runs on main are
-# never cancelled, so every merged commit gets a result.
+# A new push to a PR cancels that PR's run still in progress. Runs on main and
+# dev are never cancelled, so every pushed commit there gets a result.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
