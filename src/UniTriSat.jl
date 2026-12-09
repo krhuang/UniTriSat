@@ -534,10 +534,6 @@ function setup_run( polytopes::Vector{Matrix{Int}};
         Precision.check_gpu_precision(polytopes)
     end
 
-    if circuit_intersection_clauses
-        @warn("The circuits backend calls TOPCOM's `points2circuits` and requires TOPCOM 1.2.0 or newer; earlier versions use different circuit conventions.")
-    end
-
     if isempty(polytopes)
         @warn("No polytopes provided to setup_run.")
         return RunResult(Vector{TriangulationResult}(), 0, 0, 0, 0, 0, 0, 0, 0, 0.0)

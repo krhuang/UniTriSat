@@ -73,6 +73,7 @@ export all_simplices,
     compute_intersections_incremental,
     compute_intersections_standard,
     compute_intersections_circuits,
+    compute_signed_circuits,
     compute_face_clauses,
     find_generic_point,
     compute_central_indices,
@@ -579,85 +580,201 @@ function compute_intersections_standard(P::Matrix{Int}, S_indices, dim::Int, con
     return CPUIntersection.get_intersecting_pairs_cpu_generic(P, S_indices, Val(dim))
 end
 
-# Computing the signed circuits of the point configuration
-# We could do this via TOPCOM
-# I wonder if our simplices being unimodular reduces the set significantly?? Ask Santiago/Jesus...
-function compute_signed_circuits_via_TOPCOM(P::Matrix{Int})
-    n, d = size(P)
+# ====================================================================
+# Signed circuits of the point configuration
+# ====================================================================
+#
+# A circuit is a minimal affinely dependent subset C of the lattice points.
+# Its affine dependency  sum_c lam_c * p_c = 0,  sum_c lam_c = 0  is unique up
+# to scaling, so splitting C by the sign of lam_c gives (C+, C-), well defined
+# up to swapping the two sides.
+#
+# These used to come from TOPCOM's `points2circuits`, run as a subprocess once
+# per polytope; that cost 12-24 ms per call even for 10-point inputs, which
+# dominated whole runs over many small polytopes.  They are now computed here,
+# with exact integer arithmetic, and agree with TOPCOM 1.2.0 on the
+# small-lattice-polytopes test data.
+#
+# Enumeration.  Take a (d+2)-subset Z = (z_0, ..., z_{d+1}).  The d+1 edge
+# vectors z_j - z_0 lie in R^d, so the d x (d+1) matrix A with those columns
+# has a nonzero kernel.  By Cramer's rule mu_j = (-1)^j det(A without column j)
+# satisfies A * mu = 0; this is the generalized cross product of the d rows of
+# A.  Then lam = (-sum(mu), mu_1, ..., mu_{d+1}) is an affine dependency of Z.
+#   * If rank A == d, mu != 0 spans the kernel, so lam is Z's only dependency
+#     up to scaling.  Any circuit C inside Z has a dependency supported exactly
+#     on C, which must then be a multiple of lam; hence supp(lam) is the unique
+#     circuit inside Z, and it is minimal by construction.
+#   * If rank A < d, every minor vanishes, mu == 0, and Z is skipped.
+#   * Every circuit C is found: the points are full-dimensional (otherwise
+#     there are no full-dimensional simplices and this is never reached), so C
+#     extends to a (d+2)-subset whose edge vectors span R^d.
+# A circuit is found once per such extension, so results are deduplicated.
 
-    # Homogenize the point configuration.
-    H = hcat(P, ones(Int, n))
+# Bitmask over point indices, wide enough for `n` points.
+_point_mask_type(n::Int) = n <= 64 ? UInt64 : n <= 128 ? UInt128 : BigInt
 
-    point_strs = ["[" * join(H[i, :], ",") * "]" for i in 1:n]
-    topcom_input = "[" * join(point_strs, ",") * "]\n"
+# Below this many (d+2)-subsets, spawning tasks costs more than it saves;
+# run_processing calls this once per polytope, often on tiny inputs.
+const CIRCUIT_THREADING_MIN_SUBSETS = 10_000
 
-    out = IOBuffer()
-    err = IOBuffer()
-
-    cmd = pipeline(
-        `points2circuits`;
-        stdin = IOBuffer(topcom_input),
-        stdout = out,
-        stderr = err,
-    )
-
-    run(cmd)
-
-    # TOPCOM writes diagnostic information to stderr, so we don't
-    # treat nonempty stderr as an error.
-    return parse_topcom_circuits(String(take!(out)))
-end
-
-function parse_topcom_circuits(output_str::String)
-    circuits = Vector{Tuple{Vector{Int}, Vector{Int}}}()
-
-    # TOPCOM outputs circuits as:
-    # [{0,3},{1,2}]
-    #
-    # The indices are 0-based; convert them to Julia's 1-based indexing.
-    for m in eachmatch(r"\[\{([^{}]*)\},\{([^{}]*)\}\]", output_str)
-        pos_str, neg_str = m.captures
-
-        C_pos = isempty(strip(pos_str)) ?
-            Int[] :
-            parse.(Int, strip.(split(pos_str, ",")))
-
-        C_neg = isempty(strip(neg_str)) ?
-            Int[] :
-            parse.(Int, strip.(split(neg_str, ",")))
-
-        push!(circuits, (C_pos .+ 1, C_neg .+ 1))
+# The generalized cross product kernels use Int64 Laplace expansion (D <= 6) or
+# Int128 Bareiss narrowed to Int64 (D >= 7).  Laplace is exact modulo 2^64, so
+# either way the result is exact as long as every d x d minor of an edge matrix
+# fits in Int64 (as does -sum(mu), itself such a minor up to sign).  Row k of
+# such a minor has entries bounded by the spread W_k of coordinate k, so
+# Hadamard's inequality gives |minor| <= d^(d/2) * prod_k W_k.
+function _check_circuit_minor_bound(P::Matrix{Int})
+    d = size(P, 2)
+    log2_bound = (d / 2) * log2(d)
+    for k in 1:d
+        lo, hi = extrema(@view P[:, k])
+        log2_bound += log2(max(Float64(hi) - Float64(lo), 1.0))
     end
-
-    return circuits
+    log2_bound < 62 || error(
+        "compute_signed_circuits: coordinate spread too large for exact Int64 " *
+        "minors in dimension $d (Hadamard bound 2^$(round(log2_bound; digits = 1))).")
+    return nothing
 end
 
+# Adds to `out` every circuit found from a (D+2)-subset whose smallest point is
+# `first`, as an oriented (pos, neg) bitmask pair.
+function _circuits_from_first!(out::Set{Tuple{T,T}}, P::Matrix{Int}, first::Int,
+                               ::Val{D}, ::Type{T}, skip_singleton_sides::Bool) where {D,T}
+    n = size(P, 1)
+    for rest in combinations((first + 1):n, D + 1)
+        # rows[k][j] = coordinate k of the edge vector P[rest[j]] - P[first]
+        rows = SVector{D,SVector{D + 1,Int64}}(ntuple(k ->
+            SVector{D + 1,Int64}(ntuple(j -> @inbounds(P[rest[j], k] - P[first, k]), Val(D + 1))),
+            Val(D)))
+        mu = CPUIntersection._generalized_cross_product(rows)
+        iszero(mu) && continue
+        lam0 = -sum(mu)
 
-
-# Function for computing intersecting pairs via circuits
-# This computes more incompatible pairs than just nontrivial interior intersection
-function compute_intersections_circuits(P::Matrix{Int}, S_indices, dim::Int, config::Config, log_verbose::Function)
-    intersection_clauses = Vector{Vector{Int}}()
-    signed_circuits = compute_signed_circuits_via_TOPCOM(P)
-    for (C_pos, C_neg) in signed_circuits
-        pos_superset_simplices_idx = Int[]
-        neg_superset_simplices_idx = Int[]
-        for (idx, simplex) in enumerate(S_indices)
-            if issubset(C_pos, simplex)
-                push!(pos_superset_simplices_idx, idx)
-            elseif issubset(C_neg, simplex)
-                push!(neg_superset_simplices_idx, idx)
+        # Orient so the smallest index in the support is positive: that is
+        # `first` if lam0 != 0, else the first nonzero mu_j (rest is sorted).
+        s = lam0 != 0 ? sign(lam0) : sign(mu[findfirst(!iszero, mu)])
+        pos = zero(T)
+        neg = zero(T)
+        if s * lam0 > 0
+            pos |= one(T) << (first - 1)
+        elseif s * lam0 < 0
+            neg |= one(T) << (first - 1)
+        end
+        for j in 1:(D + 1)
+            c = s * mu[j]
+            if c > 0
+                pos |= one(T) << (rest[j] - 1)
+            elseif c < 0
+                neg |= one(T) << (rest[j] - 1)
             end
         end
-        for i in pos_superset_simplices_idx, j in neg_superset_simplices_idx
-            push!(intersection_clauses, [-i, -j])
+        skip_singleton_sides && (count_ones(pos) == 1 || count_ones(neg) == 1) && continue
+        push!(out, (pos, neg))
+    end
+    return out
+end
+
+function _signed_circuits(P::Matrix{Int}, ::Val{D}, ::Type{T},
+                          skip_singleton_sides::Bool) where {D,T}
+    n = size(P, 1)
+    last_first = n - D - 1       # leaves room for D + 1 larger points
+    found = Set{Tuple{T,T}}()
+    last_first < 1 && return Tuple{T,T}[]
+
+    if nthreads() == 1 || binomial(big(n), D + 2) < CIRCUIT_THREADING_MIN_SUBSETS
+        for first in 1:last_first
+            _circuits_from_first!(found, P, first, Val(D), T, skip_singleton_sides)
+        end
+    else
+        # Same scheme as compute_intersections_incremental: workers pull the
+        # next smallest point from an atomic counter.
+        next_first = Threads.Atomic{Int}(1)
+        tasks = map(1:nthreads()) do _
+            Threads.@spawn begin
+                local_found = Set{Tuple{T,T}}()
+                while true
+                    first = Threads.atomic_add!(next_first, 1)
+                    first > last_first && break
+                    _circuits_from_first!(local_found, P, first, Val(D), T, skip_singleton_sides)
+                end
+                local_found
+            end
+        end
+        for t in tasks
+            union!(found, fetch(t))
         end
     end
-    #println(P)
-    #println(S_indices)
-    #println(signed_circuits)
-    #println(intersection_clauses)
-    return intersection_clauses
+    # Sorted so the clause order, and hence the solver's search, is reproducible.
+    return sort!(collect(found))
+end
+
+"""
+    compute_signed_circuits(P; skip_singleton_sides = false) -> Vector{Tuple{T,T}}
+
+All signed circuits of the points in the rows of `P`, as `(pos, neg)` bitmasks
+over the row indices (bit `i-1` is point `i`), oriented so the smallest index
+is in `pos`.  `T` is `UInt64`, `UInt128` or `BigInt` depending on `size(P, 1)`.
+
+With `skip_singleton_sides = true`, circuits with a one-point side are left
+out.  Such a side {p} lies in the relative interior of the other side's convex
+hull, so the other side is never a face of a lattice-empty (e.g. unimodular)
+simplex, and the circuit cannot produce an intersection clause among those.
+"""
+function compute_signed_circuits(P::Matrix{Int}; skip_singleton_sides::Bool = false)
+    n, d = size(P)
+    _check_circuit_minor_bound(P)
+    return _signed_circuits(P, Val(d), _point_mask_type(n), skip_singleton_sides)
+end
+
+# Function for computing intersecting pairs via circuits.
+#
+# Two simplices sigma, tau intersect properly (in a common face) iff no circuit
+# (C+, C-) has C+ ⊆ sigma and C- ⊆ tau.  This excludes more pairs than the
+# standard backend, which only finds pairs whose interiors overlap.
+function compute_intersections_circuits(P::Matrix{Int}, S_indices, dim::Int, config::Config, log_verbose::Function)
+    # Unimodular simplices contain no lattice points besides their vertices.
+    circuits = compute_signed_circuits(P; skip_singleton_sides = config.unimodular)
+    log_verbose("     Found $(length(circuits)) relevant signed circuits.")
+    return _circuit_clauses(circuits, S_indices)
+end
+
+function _circuit_clauses(circuits::Vector{Tuple{T,T}}, S_indices) where {T}
+    # Only circuit sides that are faces of some simplex can produce a clause.
+    sides = Set{T}()
+    for (pos, neg) in circuits
+        push!(sides, pos)
+        push!(sides, neg)
+    end
+
+    # Face bitmask -> indices of the simplices containing that face.  Each
+    # circuit side is then one lookup, instead of a scan over all of S.
+    containing = Dict{T,Vector{Int}}()
+    for (k, s) in enumerate(S_indices)
+        m = length(s)
+        for sub in 1:((1 << m) - 1)
+            mask = zero(T)
+            for b in 1:m
+                if (sub >> (b - 1)) & 1 == 1
+                    mask |= one(T) << (s[b] - 1)
+                end
+            end
+            mask in sides && push!(get!(Vector{Int}, containing, mask), k)
+        end
+    end
+
+    # A pair can be caught by several circuits; emit its clause once.  A simplex
+    # never contains both sides (their union is dependent), so i != j.
+    pairs = Set{Tuple{Int,Int}}()
+    for (pos, neg) in circuits
+        A = get(containing, pos, nothing)
+        A === nothing && continue
+        B = get(containing, neg, nothing)
+        B === nothing && continue
+        for i in A, j in B
+            push!(pairs, minmax(i, j))
+        end
+    end
+    return [[-i, -j] for (i, j) in sort!(collect(pairs))]
 end
 
 
